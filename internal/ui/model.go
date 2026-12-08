@@ -869,7 +869,7 @@ func NewAppModel(appCtrl AppController, opts AppModelOptions) *AppModel {
 	m.messages = []MessageItem{}
 
 	// Wire up child components now that we have the concrete implementations.
-	m.input = NewInputComponent(width, "Enter your prompt (Type /help for commands, Ctrl+C to quit)", appCtrl)
+	m.input = NewInputComponent(width, "Enter your prompt (Type /help for commands, Ctrl+C to quit, Shift+drag to select text, /copy-last to yank last message)", appCtrl)
 
 	// Wire up cwd for @file autocomplete.
 	if ic, ok := m.input.(*InputComponent); ok && opts.Cwd != "" {
@@ -1248,26 +1248,50 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.scrollList.HandleMouseDrag(msg.X, viewY)
 		}
 
-	// ── Mouse release: finalize selection and copy to clipboard ──────────────
+	// ── Mouse release: finalize selection ────────────────────────────────────
+	// Selection is kept on screen after release so the user can press the
+	// explicit copy key (ctrl+shift+c or y) or cancel with Esc. Auto-copying
+	// on release was too easy to miss — a silent OSC-52 failure meant the
+	// user typed the next key and watched their selection disappear.
 	case tea.MouseReleaseMsg:
-		if m.scrollList.HandleMouseUp() {
-			// Selection completed — extract text and copy to clipboard.
-			if m.scrollList.HasSelection() {
-				text := m.scrollList.ExtractSelectedText()
-				if text != "" {
-					cmd := clipboard.CopyToClipboard(text)
-					cmds = append(cmds, cmd)
-				}
-				// Clear selection after copy (crush-style: copy on mouse-up).
-				m.scrollList.ClearSelection()
-			}
+		m.scrollList.HandleMouseUp()
+
+	// ── Clipboard result: surface copy failures ──────────────────────────────
+	// Issue #8 follow-on: atotto's error was previously discarded, so a
+	// broken native clipboard path (no xclip / no wl-copy / tmux with
+	// set-clipboard off) was indistinguishable from a working one. Now
+	// we render a system message whenever the native write fails.
+	case clipboard.ClipboardResultMsg:
+		if msg.Err != nil {
+			m.printSystemMessage(fmt.Sprintf(
+				"Clipboard write failed (%d bytes): %v — the OSC 52 fallback may still have delivered the copy to your terminal.",
+				msg.Size, msg.Err))
 		}
 
 	// ── Keyboard input ───────────────────────────────────────────────────────
 	case tea.KeyPressMsg:
-		// Clear any active mouse selection on keypress.
+		// Active selection consumes a set of copy/cancel keys before anything
+		// else. Other keys clear the selection *only* if they are printable —
+		// modifiers and navigation keys leave the selection alone so the user
+		// doesn't lose it to an accidental arrow press.
 		if m.scrollList.HasSelection() {
-			m.scrollList.ClearSelection()
+			switch msg.String() {
+			case "ctrl+shift+c", "y":
+				text := m.scrollList.ExtractSelectedText()
+				m.scrollList.ClearSelection()
+				if text != "" {
+					cmds = append(cmds, clipboard.CopyToClipboard(text))
+				}
+				return m, tea.Batch(cmds...)
+			case "esc":
+				m.scrollList.ClearSelection()
+				return m, tea.Batch(cmds...)
+			}
+			// Printable keys (typing in the prompt) clear the selection;
+			// non-printable keys preserve it.
+			if len(msg.Text) > 0 {
+				m.scrollList.ClearSelection()
+			}
 		}
 		switch msg.String() {
 		case "ctrl+c":
@@ -1441,6 +1465,12 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if m.stream != nil {
 						m.stream.SetThinkingVisible(m.thinkingVisible)
 					}
+				}
+			case "y":
+				// Ctrl+X y → /copy-last: yank the last non-user scrollback
+				// item to the clipboard. Primary recovery path for issue #8.
+				if cmd := m.handleCopyLastCommand(""); cmd != nil {
+					cmds = append(cmds, cmd)
 				}
 			case "e":
 				// Ctrl+X e → open $EDITOR to compose/edit the prompt.
@@ -2932,12 +2962,20 @@ func (m *AppModel) printAssistantMessage(text string) {
 }
 
 // printToolResult renders a tool result message into the ScrollList.
+// The raw tool result text is preserved on the item so /copy-last and
+// the JSONL export can recover it without ANSI escapes — this is the
+// recovery path for issue #8 when a tool call fails.
 func (m *AppModel) printToolResult(evt app.ToolResultEvent) {
 	// Render styled tool message using MessageRenderer
 	styledMsg := m.renderer.RenderToolMessage(evt.ToolName, evt.ToolArgs, evt.Result, evt.IsError)
 
-	// Add to in-memory scrollList with styled content
-	msg := NewStyledMessageItem(generateMessageID(), "tool", styledMsg.Content, styledMsg.Content)
+	// Role records whether this is an error or regular tool result so
+	// /copy-last error and /copy-last tool can each find their quarry.
+	role := "tool"
+	if evt.IsError {
+		role = "error"
+	}
+	msg := NewStyledMessageItem(generateMessageID(), role, evt.Result, styledMsg.Content)
 	m.messages = append(m.messages, msg)
 
 	// Refresh ScrollList content
@@ -2947,11 +2985,12 @@ func (m *AppModel) printToolResult(evt app.ToolResultEvent) {
 // printErrorResponse renders an error message into the ScrollList.
 func (m *AppModel) printErrorResponse(evt app.StepErrorEvent) {
 	if evt.Err != nil {
+		errText := evt.Err.Error()
 		// Render styled error message using MessageRenderer
-		styledMsg := m.renderer.RenderErrorMessage(evt.Err.Error(), time.Now())
+		styledMsg := m.renderer.RenderErrorMessage(errText, time.Now())
 
-		// Add to in-memory scrollList with styled content
-		msg := NewStyledMessageItem(generateMessageID(), "error", styledMsg.Content, styledMsg.Content)
+		// Raw error text preserved for /copy-last and session export.
+		msg := NewStyledMessageItem(generateMessageID(), "error", errText, styledMsg.Content)
 		m.messages = append(m.messages, msg)
 
 		// Refresh ScrollList content
@@ -2997,6 +3036,8 @@ func (m *AppModel) handleSlashCommand(sc *commands.SlashCommand, args string) te
 		// Clear the ScrollList so the conversation starts fresh.
 		m.messages = []MessageItem{}
 		m.printSystemMessage("Conversation cleared. Starting fresh.")
+	case "/copy-last":
+		return m.handleCopyLastCommand(args)
 	case "/clear-queue":
 		if m.appCtrl != nil {
 			m.appCtrl.ClearQueue()
@@ -3031,12 +3072,15 @@ func (m *AppModel) handleSlashCommand(sc *commands.SlashCommand, args string) te
 }
 
 // printSystemMessage renders a system-level message into the ScrollList.
+// The raw text (unstyled) is preserved on the MessageItem so /copy-last
+// and session export can recover the original content without ANSI
+// escapes.
 func (m *AppModel) printSystemMessage(text string) {
 	// Render styled system message using MessageRenderer
 	styledMsg := m.renderer.RenderSystemMessage(text, time.Now())
 
-	// Add to in-memory scrollList with styled content
-	msg := NewStyledMessageItem(generateMessageID(), "system", styledMsg.Content, styledMsg.Content)
+	// Add to in-memory scrollList with both raw text and pre-rendered styled output.
+	msg := NewStyledMessageItem(generateMessageID(), "system", text, styledMsg.Content)
 	m.messages = append(m.messages, msg)
 
 	// Refresh ScrollList content
@@ -3509,6 +3553,91 @@ func (m *AppModel) handleReloadExtCommand() tea.Cmd {
 		err := reload()
 		return extReloadResultMsg{err: err}
 	}
+}
+
+// copyLastAllSoftCap bounds /copy-last all output. Scrollback routinely
+// contains pasted file contents, tool output, and possibly secrets; an
+// uncapped yank would shove the whole thing into the OS clipboard
+// (where clipboard managers persist it) and into any OSC 52 listener
+// on the TTY. Users who need the full transcript should use /export
+// instead. 256 KiB is enough to cover a typical debugging session.
+const copyLastAllSoftCap = 256 * 1024
+
+// handleCopyLastCommand copies the raw text of the most recent scrollback
+// item matching args to the system clipboard. This is the primary recovery
+// path for issue #8: when a tool fails, a user types /copy-last to yank the
+// error text without depending on mouse selection (which is limited by
+// alt-screen mode + cell-motion mouse tracking).
+//
+// args:
+//
+//	""           → last non-user item (assistant, tool, error, system, extension)
+//	"assistant"  → last assistant message
+//	"tool"       → last tool call / result
+//	"error"      → last error
+//	"user"       → last user message
+//	"all"        → entire scrollback, items joined with blank lines
+//	               (bounded by copyLastAllSoftCap; use /export for more)
+func (m *AppModel) handleCopyLastCommand(args string) tea.Cmd {
+	filter := strings.TrimSpace(strings.ToLower(args))
+
+	if filter == "all" {
+		var buf strings.Builder
+		for _, it := range m.messages {
+			if raw := it.Raw(); raw != "" {
+				if buf.Len() > 0 {
+					buf.WriteString("\n\n")
+				}
+				buf.WriteString(raw)
+			}
+		}
+		text := buf.String()
+		if text == "" {
+			m.printSystemMessage("Nothing to copy.")
+			return nil
+		}
+		if len(text) > copyLastAllSoftCap {
+			truncated := text[:copyLastAllSoftCap]
+			m.printSystemMessage(fmt.Sprintf(
+				"Scrollback is %d bytes — /copy-last all is capped at %d bytes to avoid "+
+					"accidentally leaking the whole session to the clipboard. "+
+					"Use /export for the full transcript.",
+				len(text), copyLastAllSoftCap))
+			return clipboard.CopyToClipboard(truncated +
+				"\n\n[...truncated; use /export for full transcript...]")
+		}
+		m.printSystemMessage(fmt.Sprintf("Copied %d bytes (full scrollback) to clipboard.", len(text)))
+		return clipboard.CopyToClipboard(text)
+	}
+
+	matches := func(role string) bool {
+		if filter == "" {
+			return role != "user"
+		}
+		return role == filter
+	}
+
+	for i := len(m.messages) - 1; i >= 0; i-- {
+		it := m.messages[i]
+		if !matches(it.Role()) {
+			continue
+		}
+		text := strings.TrimSpace(it.Raw())
+		if text == "" {
+			continue
+		}
+		m.printSystemMessage(fmt.Sprintf(
+			"Copied last %s message (%d bytes) to clipboard.",
+			it.Role(), len(text)))
+		return clipboard.CopyToClipboard(text)
+	}
+
+	if filter != "" {
+		m.printSystemMessage(fmt.Sprintf("No %s message to copy.", filter))
+	} else {
+		m.printSystemMessage("No message to copy.")
+	}
+	return nil
 }
 
 func (m *AppModel) handleCompactCommand(customInstructions string) tea.Cmd {

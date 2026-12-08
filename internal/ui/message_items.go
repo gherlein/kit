@@ -52,6 +52,14 @@ func (m *TextMessageItem) ID() string {
 	return m.id
 }
 
+func (m *TextMessageItem) Role() string {
+	return m.role
+}
+
+func (m *TextMessageItem) Raw() string {
+	return m.content
+}
+
 func (m *TextMessageItem) Render(width int) string {
 	// If we have pre-rendered styled content, return it
 	if m.preRendered != "" {
@@ -136,6 +144,16 @@ func NewStreamingMessageItem(id, role string, modelName string) *StreamingMessag
 // ID returns the unique identifier.
 func (s *StreamingMessageItem) ID() string {
 	return s.id
+}
+
+// Role returns the role of this streaming message ("assistant" or "reasoning").
+func (s *StreamingMessageItem) Role() string {
+	return s.role
+}
+
+// Raw returns the accumulated text content, unstyled.
+func (s *StreamingMessageItem) Raw() string {
+	return s.content
 }
 
 // Render renders the streaming message with live content.
@@ -230,6 +248,25 @@ func NewStreamingBashOutputItem(id string, command string) *StreamingBashOutputI
 
 func (m *StreamingBashOutputItem) ID() string {
 	return m.id
+}
+
+// Role identifies this as tool output.
+func (m *StreamingBashOutputItem) Role() string {
+	return "tool"
+}
+
+// Raw returns the command plus joined stdout/stderr lines without ANSI styling.
+// Stderr lines are prefixed with "[stderr] " so the copy is self-describing.
+func (m *StreamingBashOutputItem) Raw() string {
+	var parts []string
+	if m.command != "" {
+		parts = append(parts, "$ "+m.command)
+	}
+	parts = append(parts, m.stdoutLines...)
+	for _, line := range m.stderrLines {
+		parts = append(parts, "[stderr] "+line)
+	}
+	return strings.Join(parts, "\n")
 }
 
 func (m *StreamingBashOutputItem) Render(width int) string {
@@ -341,6 +378,16 @@ func NewSystemMessageItem(id, content string) *SystemMessageItem {
 
 func (m *SystemMessageItem) ID() string {
 	return m.id
+}
+
+// Role identifies this as a system message.
+func (m *SystemMessageItem) Role() string {
+	return "system"
+}
+
+// Raw returns the unstyled text content.
+func (m *SystemMessageItem) Raw() string {
+	return m.content
 }
 
 func (m *SystemMessageItem) Render(width int) string {

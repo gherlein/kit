@@ -18,6 +18,7 @@ import (
 	"github.com/mark3labs/kit/internal/models"
 	"github.com/mark3labs/kit/internal/prompts"
 	"github.com/mark3labs/kit/internal/ui"
+	uiClipboard "github.com/mark3labs/kit/internal/ui/clipboard"
 	"github.com/mark3labs/kit/internal/ui/commands"
 	"github.com/mark3labs/kit/internal/ui/progress"
 	"github.com/mark3labs/kit/internal/watcher"
@@ -1933,6 +1934,14 @@ func runNormalMode(ctx context.Context) error {
 	// Quiet mode is not allowed in interactive mode
 	if quietFlag {
 		return fmt.Errorf("--quiet requires a prompt")
+	}
+
+	// Clipboard health check — surface a one-line warning if /copy-last
+	// and drag-select copy are likely to silently fail (missing
+	// xclip/wl-copy/pbcopy, or tmux with set-clipboard off). Only append
+	// when there's something worth telling the user.
+	if probeWarn := uiClipboard.Probe().Warning(); probeWarn != "" {
+		startupExtensionMessages = append(startupExtensionMessages, probeWarn)
 	}
 
 	return runInteractiveModeBubbleTea(ctx, appInstance, modelName, parsedProvider, kitInstance.GetLoadingMessage(), serverNames, toolNames, mcpToolCount, extensionToolCount, usageTracker, extCommands, promptTemplates, contextPaths, skillItems, getPromptTemplates, getSkillItems, getToolNames, getMCPToolCount, mcpPrompts, getMCPPrompts, expandMCPPrompt, getWidgets, getHeader, getFooter, getToolRenderer, getEditorInterceptor, getUIVisibility, getStatusBarEntries, emitBeforeFork, emitBeforeSessionSwitch, getGlobalShortcuts, getExtensionCommands, setModelForUI, emitModelChangeForUI, kitInstance.IsReasoningModel(), kitInstance.GetThinkingLevel(), setThinkingLevelForUI, switchSessionForUI, reloadExtensionsForUI, startupExtensionMessages)

@@ -53,6 +53,25 @@ var SlashCommands = []SlashCommand{
 		Aliases:     []string{"/c", "/cls"},
 	},
 	{
+		Name:        "/copy-last",
+		Description: "Copy the last message to the clipboard (/copy-last [assistant|tool|error|user|all])",
+		Category:    "System",
+		Aliases:     []string{"/cl", "/yy"},
+		Complete: func(prefix string) []string {
+			opts := []string{"assistant", "tool", "error", "user", "all"}
+			if prefix == "" {
+				return opts
+			}
+			var matches []string
+			for _, o := range opts {
+				if strings.HasPrefix(o, strings.ToLower(prefix)) {
+					matches = append(matches, o)
+				}
+			}
+			return matches
+		},
+	},
+	{
 		Name:        "/usage",
 		Description: "Show token usage statistics",
 		Category:    "Info",

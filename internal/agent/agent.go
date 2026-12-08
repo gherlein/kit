@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"charm.land/fantasy"
 
@@ -58,6 +59,27 @@ type AgentConfig struct {
 	// loading (successfully or with error). The callback receives the server
 	// name, tool count, and any error. Called from the background goroutine.
 	OnMCPServerLoaded func(serverName string, toolCount int, err error)
+
+	// ToolTimeout, if > 0, applies a per-call deadline to every tool.
+	// When a tool exceeds the timeout it returns a tool-error response
+	// and the loop continues. Zero disables the timeout wrapper
+	// entirely; the default (DefaultToolTimeout) is applied only when
+	// no caller explicitly opts out. Callers that need unbounded tool
+	// runs (e.g. interactive pairing sessions with long bash commands)
+	// can set this to a very large value.
+	ToolTimeout time.Duration
+
+	// ToolOutputCap bounds each tool's text output. Zero uses
+	// DefaultToolOutputCap; negative disables truncation. A runaway bash
+	// command or a misbehaving MCP server could otherwise flood the
+	// LLM's context window and the scrollback with a single result;
+	// truncating at the tool boundary keeps damage local.
+	ToolOutputCap int
+
+	// DisableToolSafetyWrappers, when true, skips the panic-recovery,
+	// timeout, and output-cap wrappers. Only useful in tests that want
+	// to assert raw tool behavior without the wrappers in the way.
+	DisableToolSafetyWrappers bool
 }
 
 // ToolCallHandler is a function type for handling tool calls as they happen.
@@ -152,6 +174,15 @@ type Agent struct {
 	mcpReady chan struct{}
 	// mcpErr holds any error from background MCP loading.
 	mcpErr error
+
+	// toolTimeout is applied by timeoutTool to every tool's Run call.
+	// Zero disables the timeout wrapper.
+	toolTimeout time.Duration
+	// toolOutputCap bounds each tool's text output. Zero disables truncation.
+	toolOutputCap int
+	// disableSafetyWrappers skips recoverTool/timeoutTool/capOutputTool.
+	// Testing knob; production code should leave this false.
+	disableSafetyWrappers bool
 }
 
 // GenerateWithLoopResult contains the result and conversation history from an agent interaction.
@@ -214,6 +245,31 @@ func NewAgent(ctx context.Context, agentConfig *AgentConfig) (*Agent, error) {
 		allTools = agentConfig.ToolWrapper(allTools)
 	}
 
+	// Resolve tool timeout: caller-specified overrides the default, zero
+	// means "use default", negative means "disabled".
+	toolTimeout := agentConfig.ToolTimeout
+	if toolTimeout == 0 {
+		toolTimeout = DefaultToolTimeout
+	} else if toolTimeout < 0 {
+		toolTimeout = 0
+	}
+
+	// Resolve output cap: same convention — 0 → default, negative → off.
+	outputCap := agentConfig.ToolOutputCap
+	if outputCap == 0 {
+		outputCap = DefaultToolOutputCap
+	} else if outputCap < 0 {
+		outputCap = 0
+	}
+
+	// Wrap every tool with panic recovery, a per-call timeout, and an
+	// output-size cap. This must be the final wrapper before handing to
+	// fantasy so that panics and deadlines inside the extension wrapper
+	// layer are also caught.
+	if !agentConfig.DisableToolSafetyWrappers {
+		allTools = wrapToolsForRobustness(allTools, toolTimeout, outputCap)
+	}
+
 	// Build agent options
 	agentOpts := buildAgentOptions(agentConfig, providerResult, allTools)
 
@@ -243,8 +299,11 @@ func NewAgent(ctx context.Context, agentConfig *AgentConfig) (*Agent, error) {
 		providerOptions:     providerResult.ProviderOptions,
 		skipMaxOutputTokens: providerResult.SkipMaxOutputTokens,
 		modelConfig:         agentConfig.ModelConfig,
-		authHandler:         agentConfig.AuthHandler,
-		tokenStoreFactory:   agentConfig.TokenStoreFactory,
+		authHandler:           agentConfig.AuthHandler,
+		tokenStoreFactory:     agentConfig.TokenStoreFactory,
+		toolTimeout:           toolTimeout,
+		toolOutputCap:         outputCap,
+		disableSafetyWrappers: agentConfig.DisableToolSafetyWrappers,
 	}
 
 	// Start MCP tool loading in the background if servers are configured.
@@ -337,6 +396,13 @@ func (a *Agent) rebuildFantasyAgent() {
 	}
 	if a.toolWrapper != nil {
 		allTools = a.toolWrapper(allTools)
+	}
+
+	// Apply panic-recovery and timeout wrappers on every rebuild — MCP
+	// tools that arrive asynchronously must get the same safety net as
+	// the core tools registered at startup.
+	if !a.disableSafetyWrappers {
+		allTools = wrapToolsForRobustness(allTools, a.toolTimeout, a.toolOutputCap)
 	}
 
 	providerResult := &models.ProviderResult{

@@ -21,6 +21,17 @@ type MessageItem interface {
 
 	// ID returns a unique identifier for this message (for tracking).
 	ID() string
+
+	// Role returns a tag identifying what produced this item:
+	// "user", "assistant", "tool", "error", "system", "extension", "reasoning".
+	// Used by /copy-last to filter, and by the session export to categorise.
+	Role() string
+
+	// Raw returns the unstyled text suitable for copying to the clipboard
+	// or writing to a session log. Implementations should return the
+	// underlying text, not the ANSI-styled render output. An item whose
+	// content is not text (spinners, progress bars) may return "".
+	Raw() string
 }
 
 // ScrollList manages a viewport over a list of MessageItems.
